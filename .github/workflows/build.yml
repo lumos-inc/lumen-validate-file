@@ -1,0 +1,58 @@
+name: Build
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    env:
+      AWS_REGION: us-east-1
+      ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
+      SERVICE: lumen/validate-file
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Work out stage, role and tags
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            stage=pr
+            role="${{ vars.AWS_ROLE_PR }}"
+            tags="${{ github.sha }}"
+          else
+          stage=stable
+          role="${{ vars.AWS_ROLE_STAGE }}"
+          tags="${{ github.sha }}"
+          fi
+          {
+            echo "role=${role}" 
+            echo "image=${ECR_REGISTRY}/${SERVICE}:${stage}"
+            echo "tags=${tags}"
+          }>> "${GITHUB_OUTPUT}"
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.meta.outputs.role }}
+          aws_region: ${{ env.AWS_REGION }}
+      
+      - name: Log in to ECR Public (base image pulls)
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+      
+      - name: Log in to ECR Private (service image pushes)
+        uses: aws-actions/amazon-ecr-login@v2

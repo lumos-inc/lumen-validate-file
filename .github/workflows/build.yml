@@ -4,9 +4,9 @@ on:
   pull_request:
     branches:
       - main
-  push:
-    branches:
-      - main
+  release:
+    types:
+      - published
 
 permissions:
   id-token: write
@@ -19,40 +19,92 @@ jobs:
       AWS_REGION: us-east-1
       ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
       SERVICE: lumen/validate-file
+
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
       - name: Work out stage, role and tags
         id: meta
         env:
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           if [ "$EVENT" = "pull_request" ]; then
             stage=pr
             role="${{ vars.AWS_ROLE_PR }}"
-            tags="${{ github.sha }}"
+            revision="${PR_HEAD_SHA}"
+            # Floating tag for the PR, plus one tag per commit.
+            tags="pr-${PR_NUMBER} ${PR_HEAD_SHA}"
           else
-          stage=stable
-          role="${{ vars.AWS_ROLE_STAGE }}"
-          tags="${{ github.sha }}"
+            if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release tag '${RELEASE_TAG}' is not in the form v1.2.3" >&2
+              exit 1
+            fi
+            stage=stable
+            role="${{ vars.AWS_ROLE_STABLE }}"
+            revision="${{ github.sha }}"
+            # One immutable version tag per release.
+            tags="${RELEASE_TAG}"
           fi
           {
-            echo "role=${role}" 
-            echo "image=${ECR_REGISTRY}/${SERVICE}:${stage}"
+            echo "role=${role}"
+            echo "image=${ECR_REGISTRY}/${SERVICE}/${stage}"
             echo "tags=${tags}"
-          }>> "${GITHUB_OUTPUT}"
+            echo "revision=${revision}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ steps.meta.outputs.role }}
-          aws_region: ${{ env.AWS_REGION }}
-      
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Log in to ECR Public (base image pulls)
         uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
-      
+
       - name: Log in to ECR Private (service image pushes)
         uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build image
+        run: |
+          docker build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --label "org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}" \
+            --tag candidate:latest \
+            .
+
+      - name: Smoke test
+        run: |
+          docker run --detach --name candidate --publish 9000:8080 candidate:latest
+          trap 'docker logs candidate; docker rm --force candidate' EXIT
+
+          response=""
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if response=$(curl --silent --fail --request POST \
+                 http://localhost:9000/2015-03-31/functions/function/invocations \
+                 --data '{"smoke":"test"}'); then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "response: ${response}"
+          echo "${response}" | jq --exit-status '.ok == true'
+
+      - name: Tag and push
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            docker tag candidate:latest "${IMAGE}:${tag}"
+            docker push "${IMAGE}:${tag}"
+          done

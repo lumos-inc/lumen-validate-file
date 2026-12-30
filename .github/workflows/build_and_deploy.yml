@@ -102,9 +102,25 @@ jobs:
       - name: Tag and push
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          TAG: ${{ steps.meta.outputs.tags }}
         run: |
           for tag in $TAGS; do
             docker tag candidate:latest "${IMAGE}:${tag}"
             docker push "${IMAGE}:${tag}"
           done
+
+      - name: Deploy to lambda
+        if: github.event_name == 'release'
+        env:
+          FUNCTION: lumen-validate-file-dev
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.event.release.tag_name }}
+        run: |
+          aws lambda update-function-code \
+            --function-name $FUNCTION \
+            --image-uri ${IMAGE}:${TAG}
+
+          aws lambda wait function-updated --function-name $FUNCTION
+          
+          aws lambda get-function --function-name $FUNCTION \
+          --query 'Code.ImageUri' --output text
